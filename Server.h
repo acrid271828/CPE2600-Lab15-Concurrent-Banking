@@ -1,3 +1,5 @@
+#define MAX_TOKENS 2
+
 /**
  * Initialises the UDP hosting for the server
  */
@@ -11,7 +13,7 @@ int database_init();
 /**
  * Splits a user's input by spaces
  */
-int tokenize(char* line);
+int tokenize(char* (*tokens)[MAX_TOKENS], char* line);
 
 /**
  * Saves all accounts to the database
