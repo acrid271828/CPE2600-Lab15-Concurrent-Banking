@@ -19,6 +19,7 @@
 #include <signal.h>
 #include <time.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include "Server.h"
 
 
@@ -41,14 +42,21 @@ typedef struct {
   double balance;
 } Account;
 
+typedef enum {
+  OPEN,
+  IN_USE,
+  TERM,
+  FINISHED,
+} ThreadState;
+
 typedef struct {
   Account* account;
   int csock;
   struct sockaddr_in client_addr;
+  _Atomic ThreadState state;
 } ThreadInfo;
 
 static Account* accounts;
-static Account* account;
 static pthread_t threads[N_THREADS];
 static ThreadInfo thread_infos[N_THREADS];
 static int accounts_len;
@@ -57,19 +65,26 @@ static FILE* logfile;
 void exit_handler(int sig) {
     logprint("Process terminated");
     save_accounts();
+    for(int i = 0; i < N_THREADS; i++){
+      switch(atomic_load(&thread_infos[i].state)){
+        case IN_USE:
+          atomic_store(&thread_infos[i].state, TERM);
+          // no break
+        case FINISHED:
+          pthread_join(threads[i], NULL);
+          break;
+      }
+    }
     exit(0);
 }
-
-
 
 void* handle_user_session(void* thread_info){
   ThreadInfo* data = (ThreadInfo*) thread_info;
   char line[256] = {0};
   char* tokens[MAX_TOKENS];
-  sprintf(tokens[0], "not exit");
+  tokens[0] = "not exit";
   // process commands
-  while(strcmp(tokens[0], "exit")){
-    printf("ummm: %d", data->csock);
+  while(strcmp(tokens[0], "exit") && atomic_load(&data->state) != TERM){
     n = recvfrom(data->csock, line, MAX, 0, NULL, NULL);
     if (n <= 0)
     {
@@ -86,10 +101,8 @@ void* handle_user_session(void* thread_info){
 
     if (tokens[0] == NULL){
       sprintf(response, "Too few arguments. Type help for a list of commands");
-    }
-
-    if (!strcmp(tokens[0], "balance")){
-      sprintf(response, "Current Balance: $%.2f", account->balance);
+    } else if (!strcmp(tokens[0], "balance")){
+      sprintf(response, "Current Balance: $%.2f", data->account->balance);
     } else if (!strcmp(tokens[0], "exit")){
       sprintf(response, "Thank you for using Alex Online Banking!");
     } else if (!strcmp(tokens[0], "help")){
@@ -102,14 +115,14 @@ void* handle_user_session(void* thread_info){
         if (amount <= 0){
           sprintf(response, "Please enter a positive amount to withdraw");
         } else {
-          if (account->balance < amount){
-            sprintf(response, "Insufficent funds ($%.2f)", account->balance);
+          if (data->account->balance < amount){
+            sprintf(response, "Insufficent funds ($%.2f)", data->account->balance);
           } else {
-            account->balance -= amount;
-            sprintf(response, "Withdrawal of $%.2f successful. New Balance: $%.2f", amount, account->balance);
+            data->account->balance -= amount;
+            sprintf(response, "Withdrawal of $%.2f successful. New Balance: $%.2f", amount, data->account->balance);
             char buffer[MAX];
             sprintf(buffer, "Acc %d: Withdrawal of $%.2f successful. New Balance: $%.2f",
-                account->name, amount, account->balance);
+                data->account->name, amount, data->account->balance);
             logprint(buffer);
           }
         }
@@ -122,11 +135,11 @@ void* handle_user_session(void* thread_info){
         if (amount <= 0){
           sprintf(response, "Please enter a positive amount to deposit");
         } else {
-          account->balance += amount;
-          sprintf(response, "Deposit of $%.2f successful. New Balance: $%.2f", amount, account->balance);
+          data->account->balance += amount;
+          sprintf(response, "Deposit of $%.2f successful. New Balance: $%.2f", amount, data->account->balance);
           char buffer[MAX];
           sprintf(buffer, "Acc %d: Deposit of $%.2f successful. New Balance: $%.2f",
-              account->name, amount, account->balance);
+              data->account->name, amount, data->account->balance);
           logprint(buffer);
         }
       }
@@ -134,10 +147,11 @@ void* handle_user_session(void* thread_info){
 
     // write back to client
     //n = write(csock, line, MAX);
-    n = sendto(csock, response, MAX, 0, (struct sockaddr *)&client_addr, sizeof(client_addr));
-    printf("server wrote %s\n", response);
+    n = sendto(data->csock, response, MAX, 0, (struct sockaddr *)&(data->client_addr), sizeof(data->client_addr));
   }
   data->account = NULL;
+  atomic_store(&data->state, FINISHED);
+  close(data->csock);
 }
 
 int main (void)
@@ -169,8 +183,9 @@ int main (void)
       , MAX, 0, (struct sockaddr *)&client_addr, sizeof(client_addr));
   
     // log in
-    account = NULL;
-    for(int attempts = 3; attempts > 0 && account == NULL; attempts--){
+    Account* account = NULL;
+    int success = 0;
+    for(int attempts = 3; attempts > 0 && !success; attempts--){
       //n = read(csock, line, MAX);
       n = recvfrom(csock, line, MAX, 0, NULL, NULL);
       if (n <= 0)
@@ -180,7 +195,6 @@ int main (void)
         break;
       }
 
-      printf("server read %s\n", line);
       if (!strcmp(line, "exit")){
         raise(SIGINT);
       }
@@ -193,29 +207,27 @@ int main (void)
             if (thread_infos[j].account != NULL && thread_infos[j].account->name == atoi(line)){
               sendto(csock, "Account already logged into by another device", MAX, 0, (struct sockaddr *)&client_addr, sizeof(client_addr));
               available = 0;
-            } else if (thread_infos[j].account == NULL){
+            } else if (thread_infos[j].state == OPEN){
               avail_thread = j;
             }
           }
           if (available){
-            printf("we found it\n");
             if (avail_thread == -1){
               printf("Servers at max capacity. Please wait...");
             } else {
               sendto(csock, "Login succesful!", MAX, 0, (struct sockaddr *)&client_addr, sizeof(client_addr));
-              if (thread_infos[avail_thread].csock != -1){
+              if (atomic_load(&thread_infos[avail_thread].state) == FINISHED){
                 // close the last thread on that slot
-                printf("joinging\n");
                 pthread_join(threads[avail_thread], NULL);
               }
               thread_infos[avail_thread].account = account;
               thread_infos[avail_thread].csock = csock;
               thread_infos[avail_thread].client_addr = client_addr;
-              pthread_create(threads + avail_thread, NULL, handle_user_session, (void*) &thread_infos[avail_thread]);
+              thread_infos[avail_thread].state = IN_USE;
+              pthread_create(&(threads[avail_thread]), NULL, handle_user_session, (void*) &(thread_infos[avail_thread]));
+              success = 1;
             }
-          }
-          
-          break;
+          }          
         }
       }
       if (account == NULL){
@@ -224,7 +236,11 @@ int main (void)
       }
     }
 
-    
+    if (!success){
+      sendto(csock, "Login failed.",
+            MAX, 0, (struct sockaddr *)&client_addr, sizeof(client_addr));
+      close(csock); 
+    }
   }
 }
 
