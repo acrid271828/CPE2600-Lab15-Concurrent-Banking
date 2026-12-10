@@ -71,7 +71,7 @@ void exit_handler(int sig) {
           atomic_store(&thread_infos[i].state, TERM);
           sendto(thread_infos[i].csock, "Server shutdown.",
              MAX, 0, (struct sockaddr *)&(thread_infos[i].client_addr), sizeof(thread_infos[i].client_addr));
-          close(thread_infos[i].csock);
+          shutdown(thread_infos[i].csock, SHUT_RDWR);
           // no break
         case FINISHED:
           pthread_join(threads[i], NULL);
@@ -90,21 +90,18 @@ void* handle_user_session(void* thread_info){
   char line[256] = {0};
   char* tokens[MAX_TOKENS];
   tokens[0] = "not exit";
-  int sock_closed = 0;
   // process commands
   while(strcmp(tokens[0], "exit") && atomic_load(&data->state) != TERM){
     n = recvfrom(data->csock, line, MAX, 0, NULL, NULL);
     if (n <= 0)
     {
-      printf("server client died, server loops\n");
       if (atomic_load(&data->state) != TERM){
-        close(data->csock);
+        printf("server client died, thread exits\n");
       }
-      sock_closed = 1;
       break;
     }
 
-    char response[MAX];
+    char response[MAX] = {0};
     // response if not overridden
     sprintf(response, "Unrecognized command. Type help for a list of commands");
 
@@ -164,9 +161,7 @@ void* handle_user_session(void* thread_info){
   }
   data->account = NULL;
   atomic_store(&data->state, FINISHED);
-  if (!sock_closed){
-    close(data->csock);
-  }
+  close(data->csock);
   return NULL;
 }
 
@@ -212,24 +207,25 @@ int main (void)
       }
 
       if (!strcmp(line, "exit")){
-        raise(SIGINT);
+        attempts = 0;
+        break;
       }
       for(int i = 0; i < accounts_len; i++){
         if (accounts[i].name == atoi(line)){
           account = accounts + i;
-          int available = 1;
+          int avail_acc = 1;
           int avail_thread = -1;
           for(int j = 0; j < N_THREADS; j++){
             if (thread_infos[j].account != NULL && thread_infos[j].account->name == atoi(line)){
               sendto(csock, "Account already logged into by another device", MAX, 0, (struct sockaddr *)&client_addr, sizeof(client_addr));
-              available = 0;
-            } else if (thread_infos[j].state == OPEN){
+              avail_acc = 0;
+            } else if (atomic_load(&thread_infos[j].state) == OPEN){
               avail_thread = j;
             }
           }
-          if (available){
+          if (avail_acc){
             if (avail_thread == -1){
-              printf("Servers at max capacity. Please wait...");
+              sendto(csock, "Servers at max capacity. Please try later", MAX, 0, (struct sockaddr *)&client_addr, sizeof(client_addr));
             } else {
               sendto(csock, "Login succesful!", MAX, 0, (struct sockaddr *)&client_addr, sizeof(client_addr));
               if (atomic_load(&thread_infos[avail_thread].state) == FINISHED){
