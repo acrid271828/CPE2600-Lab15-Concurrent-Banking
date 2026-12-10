@@ -2,10 +2,8 @@
 *  Filename: TCP Server.c
 *  Description: Basic TCP comms
 *  Author: Alex Grant
-*  Date: 12/8/2024
-*  Note: gcc -o Server Server.c
-*        ./Client
-*        ./Server
+*  Date: 12/10/2024
+*  Note: $ make Server
 ***********************************************/  
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +16,8 @@
 #include <unistd.h>
 #include <signal.h>
 #include <time.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include "Server.h"
 
 
@@ -28,27 +28,142 @@
 #define BUFLEN 256
 #define SERVER_PORT 1234
 #define DATABASE_FILE "database.csv"
-#define MAX_TOKENS 2
+#define N_THREADS 4
 
-char line[BUFLEN];
-char* tokens[MAX_TOKENS];
+// char line[BUFLEN];
+// char* tokens[MAX_TOKENS];
 struct sockaddr_in server_addr, client_addr;
-int mysock, csock, r, len, n;
+int mysock, csock, r, n;
+socklen_t len;
 
 typedef struct {
   int name;
   double balance;
 } Account;
 
+typedef enum {
+  OPEN,
+  IN_USE,
+  TERM,
+  FINISHED,
+} ThreadState;
+
+typedef struct {
+  Account* account;
+  int csock;
+  struct sockaddr_in client_addr;
+  _Atomic ThreadState state;
+} ThreadInfo;
+
 static Account* accounts;
-static Account* account;
+static pthread_t threads[N_THREADS];
+static ThreadInfo thread_infos[N_THREADS];
 static int accounts_len;
 static FILE* logfile;
 
+
 void exit_handler(int sig) {
     logprint("Process terminated");
+    for(int i = 0; i < N_THREADS; i++){
+      switch(atomic_load(&thread_infos[i].state)){
+        case IN_USE:
+          atomic_store(&thread_infos[i].state, TERM);
+          sendto(thread_infos[i].csock, "Server shutdown.",
+             MAX, 0, (struct sockaddr *)&(thread_infos[i].client_addr), sizeof(thread_infos[i].client_addr));
+          // kicks the thread out of waiting for a recvfrom() response
+          shutdown(thread_infos[i].csock, SHUT_RDWR);
+          // no break
+        case FINISHED:
+          pthread_join(threads[i], NULL);
+          break;
+        default:
+          break;
+      }
+    }
     save_accounts();
+    free(accounts);
     exit(0);
+}
+
+void* handle_user_session(void* thread_info){
+  ThreadInfo* data = (ThreadInfo*) thread_info;
+  char line[256] = {0};
+  char* tokens[MAX_TOKENS];
+  tokens[0] = "not exit";
+  // process commands
+  while(strcmp(tokens[0], "exit") && atomic_load(&data->state) != TERM){
+    n = recvfrom(data->csock, line, MAX, 0, NULL, NULL);
+    if (n <= 0)
+    {
+      if (atomic_load(&data->state) != TERM){
+        printf("server client died, thread exits\n");
+      }
+      break;
+    }
+
+    char response[MAX] = {0};
+
+    // response if not overridden
+    sprintf(response, "Unrecognized command. Type help for a list of commands");
+
+    tokenize(&tokens, line);
+
+    if (tokens[0] == NULL){
+      sprintf(response, "Too few arguments. Type help for a list of commands");
+    } else if (!strcmp(tokens[0], "balance")){
+      sprintf(response, "Current Balance: $%.2f", data->account->balance);
+    } else if (!strcmp(tokens[0], "exit")){
+      sprintf(response, "Thank you for using Alex Online Banking!");
+    } else if (!strcmp(tokens[0], "help")){
+      sprintf(response, "Commands: withdraw <amount>, deposit <amount>, balance, exit");
+    } else if (!strcmp(tokens[0], "withdraw")){
+      if (tokens[1] == NULL){
+          sprintf(response, "Too few arguments. Type help for a list of commands");
+      } else {
+        double amount = atof(tokens[1]);
+        if (amount <= 0){
+          sprintf(response, "Please enter a positive amount to withdraw");
+        } else {
+          if (data->account->balance < amount){
+            sprintf(response, "Insufficent funds ($%.2f)", data->account->balance);
+          } else {
+            data->account->balance -= amount;
+            sprintf(response, "Withdrawal of $%.2f successful. New Balance: $%.2f", amount, data->account->balance);
+            char buffer[MAX];
+            sprintf(buffer, "Acc %d: Withdrawal of $%.2f successful. New Balance: $%.2f",
+                data->account->name, amount, data->account->balance);
+            logprint(buffer);
+          }
+        }
+      }
+    } else if (!strcmp(tokens[0], "deposit")){
+      if (tokens[1] == NULL){
+          sprintf(response, "Too few arguments. Type help for a list of commands");
+      } else {
+        double amount = atof(tokens[1]);
+        if (amount <= 0){
+          sprintf(response, "Please enter a positive amount to deposit");
+        } else {
+          data->account->balance += amount;
+          sprintf(response, "Deposit of $%.2f successful. New Balance: $%.2f", amount, data->account->balance);
+          char buffer[MAX];
+          sprintf(buffer, "Acc %d: Deposit of $%.2f successful. New Balance: $%.2f",
+              data->account->name, amount, data->account->balance);
+          logprint(buffer);
+        }
+      }
+    }
+
+    // write back to client
+    //n = write(csock, line, MAX);
+    if (atomic_load(&data->state) != TERM){
+      n = sendto(data->csock, response, MAX, 0, (struct sockaddr *)&(data->client_addr), sizeof(data->client_addr));
+    }
+  }
+  data->account = NULL;
+  atomic_store(&data->state, FINISHED);
+  close(data->csock);
+  return NULL;
 }
 
 int main (void)
@@ -80,8 +195,9 @@ int main (void)
       , MAX, 0, (struct sockaddr *)&client_addr, sizeof(client_addr));
   
     // log in
-    account = NULL;
-    for(int attempts = 3; attempts > 0 && account == NULL; attempts--){
+    Account* account = NULL;
+    int success = 0;
+    for(int attempts = 3; attempts > 0 && !success; attempts--){
       //n = read(csock, line, MAX);
       n = recvfrom(csock, line, MAX, 0, NULL, NULL);
       if (n <= 0)
@@ -91,15 +207,42 @@ int main (void)
         break;
       }
 
-      printf("server read %s\n", line);
       if (!strcmp(line, "exit")){
-        raise(SIGINT);
+        attempts = 0;
+        break;
       }
+      // check if account exists
       for(int i = 0; i < accounts_len; i++){
         if (accounts[i].name == atoi(line)){
           account = accounts + i;
-          sendto(csock, "Login succesful!", MAX, 0, (struct sockaddr *)&client_addr, sizeof(client_addr));
-          break;
+          int avail_acc = 1;
+          int avail_thread = -1;
+          // check if account is already logged into by another terminal or max threads are running
+          for(int j = 0; j < N_THREADS; j++){
+            if (thread_infos[j].account != NULL && thread_infos[j].account->name == atoi(line)){
+              sendto(csock, "Account already logged into by another device", MAX, 0, (struct sockaddr *)&client_addr, sizeof(client_addr));
+              avail_acc = 0;
+            } else if (atomic_load(&thread_infos[j].state) == OPEN){
+              avail_thread = j;
+            } else if (atomic_load(&thread_infos[j].state) == FINISHED){
+              avail_thread = j;
+              pthread_join(threads[avail_thread], NULL);
+            }
+          }
+          if (avail_acc){
+            if (avail_thread == -1){
+              sendto(csock, "Servers at max capacity. Please try later", MAX, 0, (struct sockaddr *)&client_addr, sizeof(client_addr));
+            } else {
+              sendto(csock, "Login succesful!", MAX, 0, (struct sockaddr *)&client_addr, sizeof(client_addr));
+              // handoff connection info to a thread
+              thread_infos[avail_thread].account = account;
+              thread_infos[avail_thread].csock = csock;
+              thread_infos[avail_thread].client_addr = client_addr;
+              thread_infos[avail_thread].state = IN_USE;
+              pthread_create(&(threads[avail_thread]), NULL, handle_user_session, (void*) &(thread_infos[avail_thread]));
+              success = 1;
+            }
+          }          
         }
       }
       if (account == NULL){
@@ -108,83 +251,20 @@ int main (void)
       }
     }
 
-    // process commands
-    while(1)
-    {
-      //n = read(csock, line, MAX);
-      n = recvfrom(csock, line, MAX, 0, NULL, NULL);
-      if (n <= 0)
-      {
-        printf("server client died, server loops\n");
-        close(csock);
-        break;
-      }
-
-      char response[MAX];
-      // response if not overridden
-      sprintf(response, "Unrecognized command. Type help for a list of commands");
-
-      tokenize(line);
-
-      if (tokens[0] == NULL){
-        sprintf(response, "Too few arguments. Type help for a list of commands");
-      }
-
-      if (!strcmp(tokens[0], "balance")){
-        sprintf(response, "Current Balance: $%.2f", account->balance);
-      } else if (!strcmp(tokens[0], "exit")){
-        sprintf(response, "Thank you for using Alex Online Banking!");
-        raise(SIGINT);
-      } else if (!strcmp(tokens[0], "help")){
-        sprintf(response, "Commands: withdraw <amount>, deposit <amount>, balance, exit");
-      } else if (!strcmp(tokens[0], "withdraw")){
-        if (tokens[1] == NULL){
-            sprintf(response, "Too few arguments. Type help for a list of commands");
-        } else {
-          double amount = atof(tokens[1]);
-          if (amount <= 0){
-            sprintf(response, "Please enter a positive amount to withdraw");
-          } else {
-            if (account->balance < amount){
-              sprintf(response, "Insufficent funds ($%.2f)", account->balance);
-            } else {
-              account->balance -= amount;
-              sprintf(response, "Withdrawal of $%.2f successful. New Balance: $%.2f", amount, account->balance);
-              char buffer[MAX];
-              sprintf(buffer, "Acc %d: Withdrawal of $%.2f successful. New Balance: $%.2f",
-                 account->name, amount, account->balance);
-              logprint(buffer);
-            }
-          }
-        }
-      } else if (!strcmp(tokens[0], "deposit")){
-        if (tokens[1] == NULL){
-            sprintf(response, "Too few arguments. Type help for a list of commands");
-        } else {
-          double amount = atof(tokens[1]);
-          if (amount <= 0){
-            sprintf(response, "Please enter a positive amount to deposit");
-          } else {
-            account->balance += amount;
-            sprintf(response, "Deposit of $%.2f successful. New Balance: $%.2f", amount, account->balance);
-            char buffer[MAX];
-            sprintf(buffer, "Acc %d: Deposit of $%.2f successful. New Balance: $%.2f",
-                account->name, amount, account->balance);
-            logprint(buffer);
-          }
-        }
-      }
-
-      // write back to client
-      //n = write(csock, line, MAX);
-      n = sendto(csock, response, MAX, 0, (struct sockaddr *)&client_addr, sizeof(client_addr));
-      printf("server wrote %s\n", response);
+    if (!success){
+      sendto(csock, "Login failed.",
+            MAX, 0, (struct sockaddr *)&client_addr, sizeof(client_addr));
+      close(csock); 
     }
   }
 }
 
 int server_init()
 {
+  for(int i = 0; i < N_THREADS; i++){
+    thread_infos[i].account = NULL;
+    thread_infos[i].csock = -1;
+  }
   accounts_len = database_init();
   if (accounts_len < 0){
     printf("Account data load error\n");
@@ -214,6 +294,7 @@ int server_init()
   printf("server is listening  ...\n");
   listen(mysock, 5); // queue length of 5
   printf("server init done\n");
+  return 0;
 }
 
 int database_init(){
@@ -256,8 +337,6 @@ int database_init(){
     rewind(file);
     
     char buffer[128];
-    size_t len = 0;
-    ssize_t read;
 
     for (size_t i = 0; i < line_count; i++) {
       fgets(buffer, 128, file);
@@ -270,12 +349,12 @@ int database_init(){
     return line_count;
 }
 
-int tokenize(char* line){
+int tokenize(char* (*tokens)[MAX_TOKENS], char* line){
   char* token = strtok(line, " ");
-  tokens[0] = token;
+  (*tokens)[0] = token;
   for(int i = 1; i < MAX_TOKENS && token != NULL; i++){
       token = strtok(NULL, " ");
-      tokens[i] = token;
+      (*tokens)[i] = token;
   }
 
   // check for excess input
@@ -297,7 +376,6 @@ int save_accounts(){
     }
 
     for(int i = 0; i < accounts_len; i++){
-      char buffer[MAX];
       fprintf(file, "%d,%.2f\n", accounts[i].name, accounts[i].balance);
     }
 
@@ -305,6 +383,7 @@ int save_accounts(){
 
     fclose(file);
     fclose(logfile);
+    return 0;
 }
 
 void logprint(char* message){
