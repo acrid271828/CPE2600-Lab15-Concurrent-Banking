@@ -29,3 +29,40 @@ Run:
 ```bash
 ./Client
 ```
+
+## Example Output
+
+Terminal 1:
+```
+Welcome! Please enter your account number
+> 123
+Login succesful!
+> deposit 10
+Deposit of $10.00 successful. New Balance: $1503.50
+> withdraw 20
+Withdrawal of $20.00 successful. New Balance: $1483.50
+> 
+Server shutdown.
+>
+```
+
+Terminal 2:
+```
+Welcome! Please enter your account number
+> 456
+Login succesful!
+> withdraw 15
+Withdrawal of $15.00 successful. New Balance: $1064.50
+>    
+Server shutdown.
+>
+```
+
+server.log:
+```
+[Thu Dec 11:01:11 2026] Acc 123: Deposit of $10.00 successful. New Balance: $1503.50
+[Thu Dec 11:01:14 2026] Acc 456: Withdrawal of $15.00 successful. New Balance: $1064.50
+[Thu Dec 11:01:17 2026] Acc 123: Withdrawal of $20.00 successful. New Balance: $1483.50
+[Thu Dec 11:01:24 2026] Process terminated
+[Thu Dec 11:01:24 2026] Account data saved
+```

@@ -2,10 +2,8 @@
 *  Filename: TCP Server.c
 *  Description: Basic TCP comms
 *  Author: Alex Grant
-*  Date: 12/8/2024
-*  Note: gcc -o Server Server.c
-*        ./Client
-*        ./Server
+*  Date: 12/10/2024
+*  Note: $ make Server
 ***********************************************/  
 #include <stdio.h>
 #include <stdlib.h>

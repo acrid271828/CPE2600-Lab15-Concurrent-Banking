@@ -1,11 +1,9 @@
 /**********************************************
 *  Filename: TCP Client.c
 *  Description: Basic TCP comms
-*  Author: Bob Turney
-*  Date: 3/7/2024
-*  Note: gcc -o Client Client.c
-*        ./Client
-*        ./Server
+*  Author: Alex Grant
+*  Date: 12/10/2024
+*  Note: $ make Client
 ***********************************************/  
 #include <stdio.h>
 #include <stdlib.h>
