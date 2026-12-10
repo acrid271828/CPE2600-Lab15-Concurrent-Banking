@@ -35,7 +35,8 @@
 // char line[BUFLEN];
 // char* tokens[MAX_TOKENS];
 struct sockaddr_in server_addr, client_addr;
-int mysock, csock, r, len, n;
+int mysock, csock, r, n;
+socklen_t len;
 
 typedef struct {
   int name;
@@ -64,17 +65,23 @@ static FILE* logfile;
 
 void exit_handler(int sig) {
     logprint("Process terminated");
-    save_accounts();
     for(int i = 0; i < N_THREADS; i++){
       switch(atomic_load(&thread_infos[i].state)){
         case IN_USE:
           atomic_store(&thread_infos[i].state, TERM);
+          sendto(thread_infos[i].csock, "Server shutdown.",
+             MAX, 0, (struct sockaddr *)&(thread_infos[i].client_addr), sizeof(thread_infos[i].client_addr));
+          close(thread_infos[i].csock);
           // no break
         case FINISHED:
           pthread_join(threads[i], NULL);
           break;
+        default:
+            break;
       }
     }
+    save_accounts();
+    free(accounts);
     exit(0);
 }
 
@@ -83,13 +90,17 @@ void* handle_user_session(void* thread_info){
   char line[256] = {0};
   char* tokens[MAX_TOKENS];
   tokens[0] = "not exit";
+  int sock_closed = 0;
   // process commands
   while(strcmp(tokens[0], "exit") && atomic_load(&data->state) != TERM){
     n = recvfrom(data->csock, line, MAX, 0, NULL, NULL);
     if (n <= 0)
     {
       printf("server client died, server loops\n");
-      close(data->csock);
+      if (atomic_load(&data->state) != TERM){
+        close(data->csock);
+      }
+      sock_closed = 1;
       break;
     }
 
@@ -147,11 +158,16 @@ void* handle_user_session(void* thread_info){
 
     // write back to client
     //n = write(csock, line, MAX);
-    n = sendto(data->csock, response, MAX, 0, (struct sockaddr *)&(data->client_addr), sizeof(data->client_addr));
+    if (atomic_load(&data->state) != TERM){
+      n = sendto(data->csock, response, MAX, 0, (struct sockaddr *)&(data->client_addr), sizeof(data->client_addr));
+    }
   }
   data->account = NULL;
   atomic_store(&data->state, FINISHED);
-  close(data->csock);
+  if (!sock_closed){
+    close(data->csock);
+  }
+  return NULL;
 }
 
 int main (void)
@@ -279,6 +295,7 @@ int server_init()
   printf("server is listening  ...\n");
   listen(mysock, 5); // queue length of 5
   printf("server init done\n");
+  return 0;
 }
 
 int database_init(){
@@ -321,8 +338,6 @@ int database_init(){
     rewind(file);
     
     char buffer[128];
-    size_t len = 0;
-    ssize_t read;
 
     for (size_t i = 0; i < line_count; i++) {
       fgets(buffer, 128, file);
@@ -362,7 +377,6 @@ int save_accounts(){
     }
 
     for(int i = 0; i < accounts_len; i++){
-      char buffer[MAX];
       fprintf(file, "%d,%.2f\n", accounts[i].name, accounts[i].balance);
     }
 
@@ -370,6 +384,7 @@ int save_accounts(){
 
     fclose(file);
     fclose(logfile);
+    return 0;
 }
 
 void logprint(char* message){

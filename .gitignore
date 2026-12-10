@@ -2,3 +2,4 @@ Client
 Server
 database.csv
 server.log
+*.o

@@ -31,10 +31,9 @@ int client_init();
 
 int main (void)
 {
-  int n;
   char line[MAX], ans[MAX];
   client_init();
-  n = read(sock, ans, MAX);
+  read(sock, ans, MAX);
   printf("%s\n", ans);
   while (strcmp(line,"exit")) // processing loop
   {
@@ -42,8 +41,8 @@ int main (void)
     bzero(line, MAX);
     fgets(line, MAX, stdin);
     line[strlen(line)-1] = 0; //remove the \n
-    n = write(sock, line, MAX);
-    n = read(sock, ans, MAX);
+    write(sock, line, MAX);
+    read(sock, ans, MAX);
     printf("%s\n", ans);
   }
   
@@ -72,4 +71,5 @@ int client_init()
   printf("connected ok  ...\n");
   
   printf("client init done\n");
+  return 0;
 }
