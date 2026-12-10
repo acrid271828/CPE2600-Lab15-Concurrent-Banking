@@ -1,5 +1,11 @@
 #define MAX_TOKENS 2
 
+
+/**
+ * Stops all threads and saves account data
+ */
+void exit_handler(int sig);
+
 /**
  * Initialises the UDP hosting for the server
  */
